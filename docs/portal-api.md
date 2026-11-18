@@ -36,3 +36,6 @@ The app stores the returned Id in `api_entry_id`. Rows synced before that are li
 
 Hours sent with a message are counted in `get_times` but are not a `working_hours` entry:
 the app marks those rows with `api_post_uuid` and edits them only locally.
+Messages with hours written from the web have no local row: the conversation window shows
+"Importa … nell'app" on your own ones and creates the synced row (`api_post_uuid` = post `uuid`,
+date = `post_date`, which the portal returns in UTC without an offset).

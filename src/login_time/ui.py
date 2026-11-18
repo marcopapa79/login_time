@@ -3,7 +3,7 @@ from __future__ import annotations
 import json
 import calendar
 import os
-from datetime import date, datetime, timedelta
+from datetime import date, datetime, timedelta, timezone
 import re
 import threading
 import tkinter as tk
@@ -1987,6 +1987,83 @@ class LoginWindow(tk.Tk):
         row_menu.popup_below(anchor, align_right=True)
 
     # ------------------------------------------------------------------ ticket conversation panel
+    @staticmethod
+    def _portal_post_time(raw: object) -> datetime | None:
+        """Local time of a ticket post: post_date comes from the portal in UTC, without an offset."""
+        try:
+            moment = datetime.fromisoformat(str(raw or "").strip())
+        except ValueError:
+            return None
+        if moment.tzinfo is None:
+            moment = moment.replace(tzinfo=timezone.utc)
+        return moment.astimezone()
+
+    def _importable_post_hours(self, post: dict[str, object]) -> str:
+        """Hours label ("1h") of one of my messages with hours that has no local row yet, else ""."""
+        if str(post.get("id_ticket_post", "")) == "-1":
+            return ""  # working-hours entry listed among the posts, not a message
+        if str(post.get("username", "")).strip().lower() != self.credentials["username"].strip().lower():
+            return ""
+        post_uuid = str(post.get("uuid", "")).strip().upper()
+        if not post_uuid or self._portal_post_time(post.get("post_date")) is None:
+            return ""
+        for row in self.work_logs:
+            if post_uuid in {str(row.get("api_post_uuid", "")).strip().upper(), str(row.get("api_entry_id", "")).strip().upper()}:
+                return ""
+        hours = portal_hours(post.get("time_spent"))
+        parsed = self._parse_working_time(f"{hours:g}") if hours and hours > 0 else None
+        return parsed[0] if parsed else ""
+
+    def _import_portal_post(
+        self,
+        ticket_code: str,
+        post: dict[str, object],
+        *,
+        ticket_uuid: str,
+        description: str,
+        parent: tk.Misc | None = None,
+    ) -> dict[str, str] | None:
+        """Add a synced local row for hours already sent with a message (e.g. from the web).
+        Nothing is sent to the portal."""
+        hours_label = self._importable_post_hours(post)
+        moment = self._portal_post_time(post.get("post_date"))
+        parsed = self._parse_working_time(hours_label) if hours_label else None
+        if parsed is None or moment is None:
+            return None
+        day = moment.date()
+        ticket_key = self._normalize_ticket_code(ticket_code)
+        similar = [
+            row
+            for row in self.work_logs
+            if self._normalize_ticket_code(str(row.get("ticket", ""))) == ticket_key
+            and str(row.get("log_date", "")) == day.isoformat()
+            and self._is_worklog_synced(row)
+            and not row.get("api_post_uuid")
+            and not row.get("api_entry_id")
+            and abs(self._hours_from_worklog_row(row) - parsed[1]) < 1e-6
+        ]
+        if similar and not messagebox.askyesno(
+            "Riga simile già presente",
+            f"In {ticket_key} c'è già una riga sincronizzata di {hours_label} del {day:%d/%m/%Y}.\n\n"
+            "Se è lo stesso messaggio, importandolo le ore verrebbero contate due volte. Importare comunque?",
+            icon="warning",
+            parent=parent,
+        ):
+            return None
+        text = html_to_text(str(post.get("text") or "")) or "Messaggio sul ticket"
+        saved = self._append_worklog_entry_with_status(
+            ticket_key,
+            hours_label,
+            description,
+            text[:1000],
+            api_synced=True,
+            api_synced_at=moment.isoformat(timespec="seconds"),
+            api_ticket_uuid=ticket_uuid,
+            log_date=day,
+            extra_fields={"api_post_uuid": str(post.get("uuid", "")).strip().upper()},
+        )
+        return self.work_logs[0] if saved else None
+
     def _open_ticket_conversation(self, ticket: str, description: str = "") -> None:
         """Non-modal window: ticket posts (ticket_posts/list) + composer for an internal note or a reply with hours."""
         ticket_code = self._normalize_ticket_code(ticket)
@@ -2096,8 +2173,32 @@ class LoginWindow(tk.Tk):
         canvas.bind("<Configure>", on_canvas_configure)
         window.scroll_canvas = canvas  # type: ignore[attr-defined]  # used by _scroll_rotellina
 
-        local_entry_ids = {str(r.get("api_entry_id", "")).upper() for r in self.work_logs if r.get("api_entry_id")}
-        local_post_ids = {str(r.get("api_post_uuid", "")).upper() for r in self.work_logs if r.get("api_post_uuid")}
+        local_entry_ids: set[str] = set()
+        local_post_ids: set[str] = set()
+
+        def refresh_local_ids() -> None:
+            local_entry_ids.clear()
+            local_entry_ids.update(str(r.get("api_entry_id", "")).upper() for r in self.work_logs if r.get("api_entry_id"))
+            local_post_ids.clear()
+            local_post_ids.update(str(r.get("api_post_uuid", "")).upper() for r in self.work_logs if r.get("api_post_uuid"))
+
+        def import_post(post: dict[str, object]) -> None:
+            details = state["details"]
+            title = str(details.get("title", "")).strip() if isinstance(details, dict) else ""
+            row = self._import_portal_post(
+                ticket_code,
+                post,
+                ticket_uuid=str(state["ticket_uuid"] or ""),
+                description=description or title or self._find_ticket_description(ticket_code),
+                parent=window,
+            )
+            if row is None:
+                return
+            render_posts()
+            self._toast(
+                f"{row.get('working_time', '')} del {self._format_row_date(row)} importate in {ticket_code}: "
+                "già sul portale, non verranno reinviate"
+            )
 
         def format_date(raw: str) -> str:
             try:
@@ -2177,6 +2278,7 @@ class LoginWindow(tk.Tk):
         def render_posts() -> None:
             for child in posts_frame.winfo_children():
                 child.destroy()
+            refresh_local_ids()
             posts = state["posts"]
             assert isinstance(posts, list)
             width = max(canvas.winfo_width() - 80, 420)
@@ -2209,7 +2311,17 @@ class LoginWindow(tk.Tk):
                 pill(top, spent, "synced").pack(side="left", padx=(6, 0))
             post_uuid = str(post.get("uuid", "")).upper()
             if post_uuid and (post_uuid in local_entry_ids or post_uuid in local_post_ids):
-                tk.Label(top, text="dall'app", font=F["small"], bg=card_bg, fg=C["subtle"]).pack(side="left", padx=(8, 0))
+                tk.Label(top, text="nell'app", font=F["small"], bg=card_bg, fg=C["subtle"]).pack(side="left", padx=(8, 0))
+            elif not is_log:
+                import_hours = self._importable_post_hours(post)
+                if import_hours:
+                    import_btn = button(top, f"Importa {import_hours} nell'app", lambda p=post: import_post(p), size="sm", parent_bg=card_bg)
+                    import_btn.pack(side="left", padx=(8, 0))
+                    Tooltip(
+                        import_btn,
+                        "Ore inviate con questo messaggio ma assenti qui (es. scritto dal web): "
+                        "aggiunge la riga già sincronizzata. Al portale non viene inviato nulla.",
+                    )
             attachments = post.get("appAttachments") or []
             if attachments:
                 tk.Label(top, text=f"{len(attachments)} allegati (apri dal portale)", font=F["small"], bg=card_bg, fg=C["subtle"]).pack(side="left", padx=(8, 0))
@@ -2521,6 +2633,7 @@ class LoginWindow(tk.Tk):
             tk.Label(grid, text=text, font=F["caption"], bg=surface, fg=C["subtle"], width=width, anchor="w").grid(row=0, column=column, sticky="w", pady=(0, 6))
 
         problems = 0
+        extra_from_posts = False
         for row_index, item in enumerate(results, start=1):
             ticket = str(item["ticket"])
             local_total = float(item["local_total"])  # type: ignore[arg-type]
@@ -2544,6 +2657,8 @@ class LoginWindow(tk.Tk):
                 posts_hours = float(item.get("posts_hours") or 0.0)  # type: ignore[arg-type]
                 if posts_hours and kind != "synced":
                     status += f" · {posts_hours:g}h da messaggi"
+                    if portal_total > local_synced:
+                        extra_from_posts = True
                 if unlinked and kind == "danger":
                     status += f" · voci non collegate: {'; '.join(str(u) for u in unlinked[:3])}"
             if kind == "danger":
@@ -2568,6 +2683,11 @@ class LoginWindow(tk.Tk):
         ]
         if links:
             summary.append(f"Collegate {len(links)} righe alla loro voce sul portale: ora si possono aggiornare o cancellare da qui.")
+        if extra_from_posts:
+            summary.append(
+                "Ore in più da messaggi scritti dal web: apri la conversazione del ticket (✉) e premi "
+                "«Importa … nell'app» sul tuo messaggio."
+            )
         # Extra Off is not compared: get_times "extra_times" is not the Day Off total of the Monthly Report.
         summary.append(f"Extra Off non confrontati (qui {off_local:g}h): controllali nel Monthly Report, riga Day Off.")
         if result.get("cancelled"):

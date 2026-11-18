@@ -15,7 +15,8 @@ locally and sync it to Quixant Hub (`https://support.quixant.com`) through its A
 - Import of QxSupport hours for the selected month
 - Advanced: API tester for the portal endpoints (profile menu)
 - Edit a synced row → the existing portal entry is updated (no duplicate); remove → optionally deleted from the portal too
-- Ticket conversation window (✉ on the ticket card): read public/internal messages, send an internal note or a reply to the customer with hours
+- Ticket conversation window (✉ on the ticket card): read public/internal messages, send an internal note or a reply to the customer with hours;
+  "Importa … nell'app" on your own messages with hours written from the web adds the matching synced row (nothing is sent)
 - "Confronta col portale": per-ticket comparison of local hours vs portal for the month; links old rows to their portal entry
 - Debug log of every API call in `logs/api_sync.log` (profile menu → "Apri log API"); API notes in `docs/portal-api.md`
 - **Jira page** (switch "Ore · Hub | Jira" in the top bar, Ctrl+1 / Ctrl+2): my Jira Cloud issues

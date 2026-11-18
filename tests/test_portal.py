@@ -140,5 +140,56 @@ class UpdateFlowTests(unittest.TestCase):
         self.assertEqual(window.sent, [])
 
 
+class ImportPostTests(unittest.TestCase):
+    POST_UUID = "81b4683e-a8ac-43aa-94f0-be07ae946cb2"
+
+    def window_with(self, rows):
+        window = object.__new__(LoginWindow)
+        window.work_logs = rows
+        window.credentials = {"username": "me@x", "password": "p"}
+        window._render_worklogs = lambda: None
+        return window
+
+    def post(self, **extra):
+        post = {
+            "id_ticket_post": 23985, "uuid": self.POST_UUID, "username": "Me@x", "post_date": "2026-11-18T12:00:00",
+            "text": "<p>all works&nbsp;fine</p>", "time_spent": "1 h", "public": False,
+        }
+        post.update(extra)
+        return post
+
+    def test_import_adds_a_synced_row_linked_to_the_post(self):
+        window = self.window_with([])
+        with mock.patch("login_time.ui.save_work_logs") as save:
+            row = window._import_portal_post("sftc-14", self.post(), ticket_uuid="4275CCB4", description="keys")
+
+        save.assert_called_once()
+        self.assertEqual(
+            {k: row[k] for k in ("ticket", "working_time", "log_date", "month", "comment", "api_synced", "api_post_uuid")},
+            {
+                "ticket": "SFTC-14", "working_time": "1h", "log_date": "2026-11-18", "month": "November 2026",
+                "comment": "all works fine", "api_synced": "true", "api_post_uuid": self.POST_UUID.upper(),
+            },
+        )
+        self.assertEqual(window._importable_post_hours(self.post()), "")
+
+    def test_only_my_unlinked_messages_with_hours_are_importable(self):
+        window = self.window_with([{"ticket": "SFTC-14", "api_entry_id": "E31CB47C-C613-407D-BAF2-7D7606D674B2"}])
+        self.assertEqual(window._importable_post_hours(self.post(time_spent="1 d")), "8h")
+        self.assertEqual(window._importable_post_hours(self.post(username="other@x")), "")
+        self.assertEqual(window._importable_post_hours(self.post(time_spent="")), "")
+        self.assertEqual(window._importable_post_hours(self.post(id_ticket_post=-1)), "")
+        self.assertEqual(window._importable_post_hours(self.post(uuid="e31cb47c-c613-407d-baf2-7d7606d674b2")), "")
+
+    def test_similar_unlinked_row_asks_before_importing(self):
+        manual = {"ticket": "SFTC-14", "log_date": "2026-11-18", "working_time": "1h", "api_synced": "true", "entry_type": "ticket_synced"}
+        window = self.window_with([manual])
+        with mock.patch("login_time.ui.messagebox.askyesno", return_value=False) as ask, mock.patch("login_time.ui.save_work_logs") as save:
+            self.assertIsNone(window._import_portal_post("SFTC-14", self.post(), ticket_uuid="", description="keys"))
+        ask.assert_called_once()
+        save.assert_not_called()
+        self.assertEqual(window.work_logs, [manual])
+
+
 if __name__ == "__main__":
     unittest.main()
