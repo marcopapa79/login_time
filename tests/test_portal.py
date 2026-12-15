@@ -1,4 +1,5 @@
 import sys
+import threading
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -189,6 +190,106 @@ class ImportPostTests(unittest.TestCase):
         ask.assert_called_once()
         save.assert_not_called()
         self.assertEqual(window.work_logs, [manual])
+
+
+class ListPostsSinceTests(unittest.TestCase):
+    def test_reads_pages_until_one_reaches_before_the_date(self):
+        from datetime import datetime, timezone
+
+        def page(day: int) -> list[dict]:
+            return [{"uuid": f"{day}-{n}", "post_date": f"2026-12-{day:02d}T10:00:00"} for n in range(10)]
+
+        portal = PortalTickets(QuixantHubClient())
+        pages = {1: page(20), 2: page(10), 3: page(1)[:9] + [{"uuid": "old", "post_date": "2026-11-30T10:00:00"}], 4: page(1)}
+        portal.list_posts = mock.Mock(side_effect=lambda _tok, _uuid, number: pages[number])
+        posts = portal.list_posts_since("tok", "ABC", datetime(2026, 12, 1, tzinfo=timezone.utc))
+        self.assertEqual(portal.list_posts.call_count, 3)
+        self.assertEqual(len(posts), 30)
+
+    def test_short_page_is_the_last_one(self):
+        from datetime import datetime, timezone
+
+        portal = PortalTickets(QuixantHubClient())
+        portal.list_posts = mock.Mock(return_value=[{"uuid": "a", "post_date": "2026-12-20T10:00:00"}])
+        self.assertEqual(len(portal.list_posts_since("tok", "ABC", datetime(2026, 12, 1, tzinfo=timezone.utc))), 1)
+        portal.list_posts.assert_called_once()
+
+
+class CompareTests(unittest.TestCase):
+    MONTH = "December 2026"
+
+    def window_with(self, rows):
+        window = object.__new__(LoginWindow)
+        window.work_logs = rows
+        window.credentials = {"username": "me@x", "password": "p"}
+        window.ticket_uuid_cache = {"QUIX-737": "UUID-737", "COLR-18": "UUID-18", "SLOC-47": "UUID-47"}
+        window.api_client = QuixantHubClient()
+        window._render_worklogs = lambda: None
+        portal = mock.Mock()
+        portal.client = window.api_client
+        window._portal_tickets = portal
+        return window, portal
+
+    def row(self, ticket, month, hours="4h", **extra):
+        row = {"ticket": ticket, "month": month, "working_time": hours, "entry_type": "work", "comment": "work",
+               "work_log": "work", "api_synced": "true", "api_entry_id": "", "api_post_uuid": ""}
+        row.update(extra)
+        return row
+
+    def test_ticket_sets_include_nearby_months_only(self):
+        window, _portal = self.window_with([
+            self.row("QUIX-737", self.MONTH),
+            self.row("COLR-18", "October 2026"),
+            self.row("QUIX-737", "November 2026"),
+            self.row("SLOC-47", "January 2026"),  # 11 months before: too far
+            self.row("OFF", "November 2026", entry_type="off"),
+        ])
+        self.assertEqual(window._compare_ticket_sets(self.MONTH), (["QUIX-737"], ["COLR-18"]))
+
+    def test_nearby_ticket_with_web_message_is_found_and_importable(self):
+        window, portal = self.window_with([
+            self.row("QUIX-737", self.MONTH, api_entry_id="E1"),
+            self.row("COLR-18", "November 2026"),
+            self.row("SLOC-47", "November 2026"),
+        ])
+        my_entry = {"Id": "E1", "Username": "me@x", "FullName": "Me Myself", "Month": self.MONTH, "WorkingTime": "4h", "Reason": "work"}
+        times = {
+            "UUID-737": {"working_times": [{"Month": self.MONTH, "FullName": "Me Myself", "WorkingTime": "4h"},
+                                           {"Month": self.MONTH, "FullName": "A Colleague", "WorkingTime": "1d"}]},
+            "UUID-18": {"working_times": [{"Month": self.MONTH, "FullName": "Me Myself", "WorkingTime": "3h"}]},
+            "UUID-47": {"working_times": [{"Month": "November 2026", "FullName": "Me Myself", "WorkingTime": "4h"}]},
+        }
+        portal.get_times.side_effect = lambda _tok, uuid: times[uuid]
+        portal.list_working_hours.side_effect = lambda _tok, uuid: [my_entry] if uuid == "UUID-737" else []
+        web_post = {"uuid": "p-web", "id_ticket_post": 5, "username": "Me@x", "post_date": "2026-12-15T08:13:00", "time_spent": "3 h", "text": "<p>hi</p>"}
+        other_posts = [
+            {"uuid": "p-old", "id_ticket_post": 4, "username": "me@x", "post_date": "2026-11-28T08:00:00", "time_spent": "1 h"},
+            {"uuid": "p-col", "id_ticket_post": 6, "username": "col@x", "post_date": "2026-12-14T08:00:00", "time_spent": "2 h"},
+            {"uuid": "p-log", "id_ticket_post": -1, "username": "me@x", "post_date": "2026-12-14T08:00:00", "time_spent": "2 h"},
+        ]
+        portal.list_posts_since.return_value = [web_post] + other_posts
+
+        with mock.patch("login_time.ui.api_log"):
+            result = window._collect_portal_comparison(
+                "tok", self.MONTH, ["QUIX-737"], ["COLR-18", "SLOC-47"], lambda *_a: None, threading.Event()
+            )
+
+        by_ticket = {item["ticket"]: item for item in result["results"]}
+        self.assertEqual(sorted(by_ticket), ["COLR-18", "QUIX-737"])  # SLOC-47 has nothing in December
+        self.assertEqual(by_ticket["QUIX-737"]["portal_total"], 4)  # the colleague's day is not mine
+        self.assertNotIn("month_posts", by_ticket["QUIX-737"])  # aligned: messages not read
+        self.assertTrue(by_ticket["COLR-18"]["nearby"])
+        self.assertEqual(by_ticket["COLR-18"]["portal_total"], 3)
+        self.assertEqual(by_ticket["COLR-18"]["month_posts"], [web_post])
+        self.assertEqual(result["nearby_checked"], 2)
+        portal.list_working_hours.assert_has_calls([mock.call("tok", "UUID-737"), mock.call("tok", "UUID-18")])
+        self.assertEqual(portal.list_working_hours.call_count, 2)  # SLOC-47: get_times only
+        self.assertEqual(window._importable_post_hours(web_post), "3h")
+
+        status, kind = window._compare_status(by_ticket["COLR-18"], 0.0, 0.0)
+        self.assertEqual(kind, "danger")
+        self.assertTrue(status.startswith("Solo sul portale: 3h"))
+        self.assertEqual(window._compare_status(by_ticket["COLR-18"], 3.0, 3.0), ("Allineato", "synced"))
 
 
 if __name__ == "__main__":

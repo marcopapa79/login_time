@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import html
 import re
+from datetime import datetime, timezone
 from html.parser import HTMLParser
 from typing import Any
 
@@ -45,6 +46,15 @@ def portal_hours(value: object) -> float | None:
     if not tokens or leftover:
         return None
     return sum(float(number.replace(",", ".")) * _UNIT_HOURS[unit.lower()] for number, unit in tokens)
+
+
+def post_time(raw: object) -> datetime | None:
+    """Time of a ticket post: post_date comes from the portal in UTC, without an offset."""
+    try:
+        moment = datetime.fromisoformat(str(raw or "").strip())
+    except ValueError:
+        return None
+    return moment.replace(tzinfo=timezone.utc) if moment.tzinfo is None else moment
 
 
 # ---------------------------------------------------------------- text helpers
@@ -220,6 +230,21 @@ class PortalTickets:
             )
         self._posts_company[key] = best_company
         return best
+
+    def list_posts_since(self, token: str, ticket_uuid: str, since: datetime, *, max_pages: int = 10) -> list[dict[str, Any]]:
+        """Posts newest first, reading pages until one reaches back before `since` (aware datetime)."""
+        posts: list[dict[str, Any]] = []
+        for page in range(1, max_pages + 1):
+            batch = self.list_posts(token, ticket_uuid, page)
+            posts.extend(batch)
+            if len(batch) < 10:
+                break
+            moments = [moment for moment in (post_time(post.get("post_date")) for post in batch) if moment is not None]
+            if moments and min(moments) < since:
+                break
+        else:
+            api_log.event(f"    messaggi: lette {max_pages} pagine, i più vecchi non sono stati controllati")
+        return posts
 
     def posts_from_ticket_company(self, ticket_uuid: str, ticket_company: str) -> bool:
         """True when the messages were read with the customer's company (internal notes may be missing)."""

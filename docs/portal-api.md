@@ -39,3 +39,12 @@ the app marks those rows with `api_post_uuid` and edits them only locally.
 Messages with hours written from the web have no local row: the conversation window shows
 "Importa … nell'app" on your own ones and creates the synced row (`api_post_uuid` = post `uuid`,
 date = `post_date`, which the portal returns in UTC without an offset).
+
+## "Confronta col portale"
+
+- Tickets compared: those with rows in the month, plus those used up to `COMPARE_NEARBY_MONTHS` (6)
+  months before/after. For the latter only `get_times` is called first; they are listed only when
+  the portal has hours of mine in the month (my `FullName` is taken from `working_hours/list`).
+- When a ticket has more hours on the portal than synced here and part of them come from messages,
+  `ticket_posts/list` is read page by page back to the start of the month; my messages with
+  `time_spent` in the month that have no local row get an "Importa Xh" button (same import as above).

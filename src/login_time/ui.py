@@ -3,7 +3,7 @@ from __future__ import annotations
 import json
 import calendar
 import os
-from datetime import date, datetime, timedelta, timezone
+from datetime import date, datetime, timedelta
 import re
 import threading
 import tkinter as tk
@@ -30,7 +30,7 @@ from .config import (
 )
 from .jira_page import JiraPage
 from .jobs import JobRunner
-from .portal import PortalTickets, find_entry_id, html_to_text, portal_hours
+from .portal import PortalTickets, find_entry_id, html_to_text, portal_hours, post_time
 from .theme import (
     C,
     F,
@@ -90,6 +90,9 @@ WEEKDAYS_IT = ["lun", "mar", "mer", "gio", "ven", "sab", "dom"]
 DB_POLL_MS = 5000
 # Room left at the bottom of the window for the database status bar (toasts sit above it).
 STATUS_BAR_MARGIN = 24 + 30
+# "Confronta col portale" also checks the tickets used this many months before/after the selected one:
+# hours written from the web on them would otherwise go unnoticed.
+COMPARE_NEARBY_MONTHS = 6
 
 
 class LoginWindow(tk.Tk):
@@ -1990,13 +1993,8 @@ class LoginWindow(tk.Tk):
     @staticmethod
     def _portal_post_time(raw: object) -> datetime | None:
         """Local time of a ticket post: post_date comes from the portal in UTC, without an offset."""
-        try:
-            moment = datetime.fromisoformat(str(raw or "").strip())
-        except ValueError:
-            return None
-        if moment.tzinfo is None:
-            moment = moment.replace(tzinfo=timezone.utc)
-        return moment.astimezone()
+        moment = post_time(raw)
+        return moment.astimezone() if moment is not None else None
 
     def _importable_post_hours(self, post: dict[str, object]) -> str:
         """Hours label ("1h") of one of my messages with hours that has no local row yet, else ""."""
@@ -2505,90 +2503,217 @@ class LoginWindow(tk.Tk):
         message_text.focus_set()
 
     # ------------------------------------------------------------------ compare month with the portal
-    def _start_portal_compare(self) -> None:
+    def _compare_ticket_sets(self, month_label: str) -> tuple[list[str], list[str]]:
+        """Tickets with rows in the month, and the other tickets used up to COMPARE_NEARBY_MONTHS away from it
+        (hours written from the web on those would otherwise never be compared)."""
+        target = datetime.strptime(month_label, "%B %Y")
+        target_index = target.year * 12 + target.month - 1
+        in_month: set[str] = set()
+        nearby: set[str] = set()
+        for row in self.work_logs:
+            ticket = str(row.get("ticket", "")).strip()
+            if ticket in {"", "OFF", "QXSUPPORT"}:
+                continue
+            month = str(row.get("month", ""))
+            if month == month_label:
+                in_month.add(ticket)
+                continue
+            try:
+                parsed = datetime.strptime(month, "%B %Y")
+            except ValueError:
+                continue
+            if abs(parsed.year * 12 + parsed.month - 1 - target_index) <= COMPARE_NEARBY_MONTHS:
+                nearby.add(ticket)
+        return sorted(in_month), sorted(nearby - in_month)
+
+    def _compare_local_hours(self, month_label: str, ticket: str) -> tuple[float, float]:
+        """(total, synced) local hours of a ticket in a month."""
+        rows = [row for row in self.work_logs if str(row.get("month", "")) == month_label and row.get("ticket") == ticket]
+        total = sum(self._hours_from_worklog_row(row) for row in rows)
+        synced = sum(self._hours_from_worklog_row(row) for row in rows if self._is_worklog_synced(row))
+        return total, synced
+
+    def _collect_portal_comparison(
+        self,
+        token: str,
+        month_label: str,
+        month_tickets: list[str],
+        nearby_tickets: list[str],
+        emit: Callable[[str, object], None],
+        cancel: threading.Event,
+    ) -> dict[str, object]:
+        """Worker side of "Confronta col portale" (no Tk calls).
+
+        Tickets of the other months cost one get_times call and are kept only when the portal has
+        hours in the month. Tickets with more hours on the portal than here also get the messages of
+        the month read, so that hours written from the web can be imported from the results window.
+        """
+        username = self.credentials["username"].strip().lower()
+        month_key = month_label.lower()
+        month_rows = [row for row in self.work_logs if str(row.get("month", "")) == month_label]
+        claimed = self._claimed_entry_ids()
+        links: list[tuple[dict[str, str], str]] = []
+        results: list[dict[str, object]] = []
+        fetched: list[tuple[dict[str, object], list[dict[str, object]], dict[str, object]]] = []
+        nearby_checked = 0
+        nearby_errors: list[str] = []
+        fullname = ""
+
+        queue = [(ticket, False) for ticket in month_tickets] + [(ticket, True) for ticket in nearby_tickets]
+        for position, (ticket, nearby) in enumerate(queue):
+            if cancel.is_set():
+                break
+            emit("current", (position, ticket))
+            if nearby:
+                nearby_checked += 1
+            item: dict[str, object] = {"ticket": ticket, "nearby": nearby}
+            try:
+                ticket_uuid = self._resolve_ticket_uuid_cached(token, ticket)
+                item["ticket_uuid"] = ticket_uuid
+                times = self.portal.get_times(token, ticket_uuid)
+                in_month = [
+                    wt
+                    for wt in times.get("working_times") or []
+                    if str(wt.get("Month", "")).lower() == month_key and (not fullname or str(wt.get("FullName", "")) == fullname)
+                ]
+                if nearby and not in_month:
+                    continue
+                entries = self.portal.list_working_hours(token, ticket_uuid)
+            except Exception as exc:  # noqa: BLE001 - one failing ticket must not stop the comparison
+                api_log.event(f"    {ticket}: ERRORE · {exc}")
+                if nearby:
+                    nearby_errors.append(ticket)
+                else:
+                    item["error"] = str(exc)
+                    results.append(item)
+                continue
+            if not fullname:
+                # Any month: get_times lists everybody's hours, only my full name tells mine apart.
+                fullname = next(
+                    (
+                        str(e.get("FullName", ""))
+                        for e in entries
+                        if str(e.get("Username", "")).lower() == username and str(e.get("FullName", "")).strip()
+                    ),
+                    "",
+                )
+            results.append(item)
+            fetched.append((item, entries, times))
+
+        if fetched and not fullname:
+            api_log.event("    nome completo non trovato nelle voci di ore: i totali get_times possono includere le ore dei colleghi")
+
+        for item, entries, times in fetched:
+            ticket = str(item["ticket"])
+            local_rows = [row for row in month_rows if row.get("ticket") == ticket]
+            local_total = sum(self._hours_from_worklog_row(row) for row in local_rows)
+            local_synced = sum(self._hours_from_worklog_row(row) for row in local_rows if self._is_worklog_synced(row))
+            mine = [
+                e for e in entries
+                if str(e.get("Username", "")).lower() == username and str(e.get("Month", "")).lower() == month_key
+            ]
+            entry_hours = sum(portal_hours(e.get("WorkingTime")) or 0.0 for e in mine)
+
+            # Link local synced rows to their portal entry (Id) when it is missing.
+            for row in local_rows:
+                if row.get("api_entry_id") or self._portal_entry_kind(row) != "entry" or not self._is_worklog_synced(row):
+                    continue
+                hours, reason = self._portal_values_of(row)
+                entry_id = find_entry_id(mine, username=username, month_label=month_label, hours=hours, reason=reason, exclude_ids=claimed)
+                if entry_id:
+                    claimed.add(entry_id.upper())
+                    links.append((row, entry_id.upper()))
+            unlinked = [e for e in mine if str(e.get("Id", "")).upper() not in claimed]
+
+            total_hours: float | None = None
+            unreadable = ""
+            for wt in times.get("working_times") or []:
+                if str(wt.get("Month", "")).lower() == month_key and (not fullname or str(wt.get("FullName", "")) == fullname):
+                    parsed_total = portal_hours(wt.get("WorkingTime"))
+                    if parsed_total is None:
+                        unreadable = str(wt.get("WorkingTime", ""))
+                        continue
+                    total_hours = (total_hours or 0.0) + parsed_total
+            if unreadable:
+                # Never report "0h on the portal" because of a format we cannot read.
+                api_log.event(f"    {ticket}: totale get_times non leggibile (\"{unreadable}\"), uso la somma delle voci")
+                total_hours = None
+            portal_total = total_hours if total_hours is not None else entry_hours
+            item.update(
+                portal_total=portal_total,
+                entry_hours=entry_hours,
+                posts_hours=max(portal_total - entry_hours, 0.0),
+                local_synced=local_synced,
+                unlinked=[f"{e.get('WorkingTime', '')} · {str(e.get('Reason', ''))[:60]}" for e in unlinked],
+            )
+            api_log.event(
+                f"    {ticket}{' (altro mese)' if item['nearby'] else ''}: qui {local_synced:g}h sincronizzate su {local_total:g}h"
+                f" · portale {portal_total:g}h ({len(mine)} voci, {len(unlinked)} non collegate)"
+            )
+
+        # Tickets of the other months with nothing of mine in this month (known only now that the full name is).
+        results = [item for item in results if not (item["nearby"] and "error" not in item and float(item["portal_total"]) < 1e-6)]  # type: ignore[arg-type]
+
+        target = datetime.strptime(month_label, "%B %Y")
+        month_start = target.astimezone()
+        month_end = datetime(target.year + target.month // 12, target.month % 12 + 1, 1).astimezone()
+        for item in results:
+            if cancel.is_set():
+                break
+            if "error" in item:
+                continue
+            portal_total = float(item["portal_total"])  # type: ignore[arg-type]
+            if portal_total - float(item["local_synced"]) < 1e-6 or float(item["posts_hours"]) < 1e-6:  # type: ignore[arg-type]
+                continue
+            emit("posts", item["ticket"])
+            try:
+                posts = self.portal.list_posts_since(token, str(item["ticket_uuid"]), month_start)
+            except Exception as exc:  # noqa: BLE001 - the comparison is still useful without the messages
+                api_log.event(f"    {item['ticket']}: messaggi non letti · {exc}")
+                item["posts_error"] = str(exc)
+                continue
+            month_posts = []
+            for post in posts:
+                moment = post_time(post.get("post_date"))
+                if (
+                    moment is not None
+                    and month_start <= moment < month_end
+                    and str(post.get("id_ticket_post", "")) != "-1"
+                    and str(post.get("username", "")).strip().lower() == username
+                    and (portal_hours(post.get("time_spent")) or 0.0) > 0
+                ):
+                    month_posts.append(post)
+            item["month_posts"] = month_posts
+            api_log.event(f"    {item['ticket']}: {len(month_posts)} tuoi messaggi con ore nel mese")
+
+        return {
+            "month_label": month_label,
+            "results": results,
+            "links": links,
+            "nearby_checked": nearby_checked,
+            "nearby_errors": nearby_errors,
+            "cancelled": cancel.is_set(),
+        }
+
+    def _start_portal_compare(self, month_label: str | None = None) -> None:
         if self.jobs.running:
             self._toast(f"Attendi: {self.jobs.label} in corso", "info")
             return
-        month_label = self._get_summary_month()
-        month_it = self._month_label_it(self.selected_month_offset)
-        month_rows = [row for row in self.work_logs if str(row.get("month", "")) == month_label]
-        tickets = sorted({str(row.get("ticket", "")) for row in month_rows if str(row.get("ticket", "")) not in {"OFF", "QXSUPPORT", ""}})
-        if not tickets:
+        month_label = month_label or self._get_summary_month()
+        month_it = self._month_label_it_from_label(month_label)
+        month_tickets, nearby_tickets = self._compare_ticket_sets(month_label)
+        if not month_tickets and not nearby_tickets:
             self._toast(f"Nessun ticket da confrontare in {month_it}", "info")
             return
-        username = self.credentials["username"].strip().lower()
-        total = len(tickets)
+        total = len(month_tickets) + len(nearby_tickets)
 
         def worker(emit: Callable[[str, object], None], cancel: threading.Event) -> dict[str, object]:
-            api_log.event(f"=== Confronto con il portale · {month_label} · {total} ticket ===")
+            api_log.event(
+                f"=== Confronto con il portale · {month_label} · {len(month_tickets)} ticket del mese"
+                f" + {len(nearby_tickets)} degli altri mesi ==="
+            )
             token = self._ensure_api_session()
-            results: list[dict[str, object]] = []
-            links: list[tuple[dict[str, str], str]] = []
-            claimed = self._claimed_entry_ids()
-            fullname = ""
-            for position, ticket in enumerate(tickets):
-                if cancel.is_set():
-                    break
-                emit("current", (position, ticket))
-                local_rows = [row for row in month_rows if row.get("ticket") == ticket]
-                local_total = sum(self._hours_from_worklog_row(row) for row in local_rows)
-                local_synced = sum(self._hours_from_worklog_row(row) for row in local_rows if self._is_worklog_synced(row))
-                item: dict[str, object] = {"ticket": ticket, "local_total": local_total, "local_synced": local_synced}
-                try:
-                    ticket_uuid = self._resolve_ticket_uuid_cached(token, ticket)
-                    entries = self.portal.list_working_hours(token, ticket_uuid)
-                    mine = [
-                        e for e in entries
-                        if str(e.get("Username", "")).lower() == username and str(e.get("Month", "")).lower() == month_label.lower()
-                    ]
-                    if mine and not fullname:
-                        fullname = str(mine[0].get("FullName", ""))
-                    entry_hours = sum(portal_hours(e.get("WorkingTime")) or 0.0 for e in mine)
-
-                    # Link local synced rows to their portal entry (Id) when it is missing.
-                    for row in local_rows:
-                        if row.get("api_entry_id") or self._portal_entry_kind(row) != "entry" or not self._is_worklog_synced(row):
-                            continue
-                        hours, reason = self._portal_values_of(row)
-                        entry_id = find_entry_id(mine, username=username, month_label=month_label, hours=hours, reason=reason, exclude_ids=claimed)
-                        if entry_id:
-                            claimed.add(entry_id.upper())
-                            links.append((row, entry_id.upper()))
-                    linked_ids = claimed | {eid for _r, eid in links}
-                    unlinked = [e for e in mine if str(e.get("Id", "")).upper() not in linked_ids]
-
-                    times = self.portal.get_times(token, ticket_uuid)
-                    total_hours: float | None = None
-                    unreadable = ""
-                    for wt in times.get("working_times") or []:
-                        if str(wt.get("Month", "")).lower() == month_label.lower() and (not fullname or str(wt.get("FullName", "")) == fullname):
-                            parsed_total = portal_hours(wt.get("WorkingTime"))
-                            if parsed_total is None:
-                                unreadable = str(wt.get("WorkingTime", ""))
-                                continue
-                            total_hours = (total_hours or 0.0) + parsed_total
-                    if unreadable:
-                        # Never report "0h on the portal" because of a format we cannot read.
-                        api_log.event(f"    {ticket}: totale get_times non leggibile (\"{unreadable}\"), uso la somma delle voci")
-                        total_hours = None
-                    portal_total = total_hours if total_hours is not None else entry_hours
-                    item.update(
-                        portal_total=portal_total,
-                        entry_hours=entry_hours,
-                        posts_hours=max(portal_total - entry_hours, 0.0),
-                        unlinked=[
-                            f"{e.get('WorkingTime', '')} · {str(e.get('Reason', ''))[:60]}" for e in unlinked
-                        ],
-                    )
-                    api_log.event(
-                        f"    {ticket}: qui {local_synced:g}h sincronizzate su {local_total:g}h · portale {portal_total:g}h "
-                        f"({len(mine)} voci, {len(unlinked)} non collegate)"
-                    )
-                except Exception as exc:  # noqa: BLE001 - one failing ticket must not stop the comparison
-                    item["error"] = str(exc)
-                    api_log.event(f"    {ticket}: ERRORE · {exc}")
-                results.append(item)
-            return {"results": results, "links": links, "cancelled": cancel.is_set()}
+            return self._collect_portal_comparison(token, month_label, month_tickets, nearby_tickets, emit, cancel)
 
         def on_cancel() -> None:
             self.jobs.cancel()
@@ -2598,6 +2723,8 @@ class LoginWindow(tk.Tk):
             if kind == "current":
                 position, ticket = payload  # type: ignore[misc]
                 self.toast.progress(f"Confronto {ticket} · {position + 1} di {total}…", position, total, on_cancel=on_cancel)
+            elif kind == "posts":
+                self.toast.progress(f"Leggo i messaggi di {payload}…", total, total, on_cancel=on_cancel)
 
         def on_finish(result: object, error: BaseException | None) -> None:
             self.toast.hide_progress()
@@ -2618,85 +2745,201 @@ class LoginWindow(tk.Tk):
         self.jobs.start(f"confronto {month_it}", worker, on_event=on_event, on_finish=on_finish)
         self.toast.progress(f"Confronto {month_it} con il portale…", 0, total, on_cancel=on_cancel)
 
+    @staticmethod
+    def _compare_status(item: dict[str, object], local_total: float, local_synced: float) -> tuple[str, str]:
+        """(text, pill kind) of one ticket in the comparison, from the portal total and the local hours now."""
+        if "error" in item:
+            return f"Errore: {str(item['error'])[:80]}", "danger"
+        portal_total = float(item["portal_total"])  # type: ignore[arg-type]
+        if abs(portal_total - local_synced) < 1e-6:
+            if local_total > local_synced + 1e-6:
+                return f"Allineato · {local_total - local_synced:g}h ancora da inviare", "pending"
+            return "Allineato", "synced"
+        if portal_total > local_synced:
+            extra = portal_total - local_synced
+            if local_total < 1e-6:
+                status = f"Solo sul portale: {extra:g}h (scritte dal web?)"
+            else:
+                status = f"Sul portale {extra:g}h in più (duplicati o voci dal web?)"
+        else:
+            status = f"Sul portale mancano {local_synced - portal_total:g}h"
+        posts_hours = float(item.get("posts_hours") or 0.0)  # type: ignore[arg-type]
+        if posts_hours:
+            status += f" · {posts_hours:g}h da messaggi"
+        unlinked = item.get("unlinked") or []
+        if unlinked:
+            status += f" · voci non collegate: {'; '.join(str(u) for u in unlinked[:3])}"  # type: ignore[union-attr]
+        return status, "danger"
+
     def _show_compare_results(self, month_it: str, result: dict[str, object]) -> None:
         results = result["results"]
         assert isinstance(results, list)
         links = result["links"]
         assert isinstance(links, list)
-        window = Modal(self, f"Confronto con il portale · {month_it}", width=760)
+        month_label = str(result["month_label"])
+        window = Modal(self, f"Confronto con il portale · {month_it}", width=900)
         body = window.body
         surface = C["surface"]
-
         grid = tk.Frame(body, bg=surface)
         grid.pack(fill="x")
-        for column, (text, width) in enumerate((("TICKET", 14), ("QUI (SINCR.)", 12), ("PORTALE", 10), ("STATO", 46))):
-            tk.Label(grid, text=text, font=F["caption"], bg=surface, fg=C["subtle"], width=width, anchor="w").grid(row=0, column=column, sticky="w", pady=(0, 6))
+        summary_label = tk.Label(body, text="", font=F["body"], bg=surface, fg=C["muted"], justify="left", anchor="w", wraplength=840)
+        summary_label.pack(fill="x", pady=(14, 0))
+        summary_label.bind("<Configure>", lambda e: summary_label.configure(wraplength=max(e.width - 4, 300)))
+        state: dict[str, object] = {"signature": None}
 
-        problems = 0
-        extra_from_posts = False
-        for row_index, item in enumerate(results, start=1):
+        def local_view() -> list[tuple[dict[str, object], float, float, list[tuple[dict[str, object], str]]]]:
+            """Local side recomputed now: rows imported here or from a conversation window count at once."""
+            view = []
+            for item in results:
+                local_total, local_synced = self._compare_local_hours(month_label, str(item["ticket"]))
+                posts = [(post, hours) for post in item.get("month_posts") or [] if (hours := self._importable_post_hours(post))]
+                view.append((item, local_total, local_synced, posts))
+            return view
+
+        def signature(view: list[tuple[dict[str, object], float, float, list[tuple[dict[str, object], str]]]]) -> tuple[object, ...]:
+            return tuple((str(item["ticket"]), round(total, 4), round(synced, 4), len(posts)) for item, total, synced, posts in view)
+
+        def import_posts(item: dict[str, object], posts: list[tuple[dict[str, object], str]]) -> None:
             ticket = str(item["ticket"])
-            local_total = float(item["local_total"])  # type: ignore[arg-type]
-            local_synced = float(item["local_synced"])  # type: ignore[arg-type]
-            if "error" in item:
-                status, kind = f"Errore: {str(item['error'])[:80]}", "danger"
-                portal_text = "—"
-            else:
-                portal_total = float(item["portal_total"])  # type: ignore[arg-type]
-                portal_text = f"{portal_total:g}h"
-                unlinked = item.get("unlinked") or []
-                if abs(portal_total - local_synced) < 1e-6:
-                    if local_total > local_synced:
-                        status, kind = f"Allineato · {local_total - local_synced:g}h ancora da inviare", "pending"
-                    else:
-                        status, kind = "Allineato", "synced"
-                elif portal_total > local_synced:
-                    status, kind = f"Sul portale {portal_total - local_synced:g}h in più (duplicati o voci dal web?)", "danger"
-                else:
-                    status, kind = f"Sul portale mancano {local_synced - portal_total:g}h", "danger"
-                posts_hours = float(item.get("posts_hours") or 0.0)  # type: ignore[arg-type]
-                if posts_hours and kind != "synced":
-                    status += f" · {posts_hours:g}h da messaggi"
-                    if portal_total > local_synced:
-                        extra_from_posts = True
-                if unlinked and kind == "danger":
-                    status += f" · voci non collegate: {'; '.join(str(u) for u in unlinked[:3])}"
-            if kind == "danger":
-                problems += 1
-            tk.Label(grid, text=ticket, font=F["body_bold"], bg=surface, fg=C["text"], anchor="w").grid(row=row_index, column=0, sticky="w", pady=3)
-            tk.Label(grid, text=f"{local_synced:g}h", font=F["body"], bg=surface, fg=C["text"], anchor="w").grid(row=row_index, column=1, sticky="w")
-            tk.Label(grid, text=portal_text, font=F["body"], bg=surface, fg=C["text"], anchor="w").grid(row=row_index, column=2, sticky="w")
-            status_label = pill(grid, status if len(status) <= 70 else status[:67] + "…", kind)
-            status_label.grid(row=row_index, column=3, sticky="w")
-            if len(status) > 70:
-                Tooltip(status_label, status)
+            description = self._find_ticket_description(ticket)
+            imported = []
+            for post, _hours in posts:
+                row = self._import_portal_post(ticket, post, ticket_uuid=str(item.get("ticket_uuid") or ""), description=description, parent=window)
+                if row is not None:
+                    imported.append(row)
+            if not window.winfo_exists():
+                return
+            refresh()
+            if imported:
+                hours = sum(self._hours_from_worklog_row(row) for row in imported)
+                messages = "1 messaggio" if len(imported) == 1 else f"{len(imported)} messaggi"
+                self._toast(f"{hours:g}h importate in {ticket} ({messages}): già sul portale, non verranno reinviate")
 
-        off_local = sum(
-            self._hours_from_worklog_row(row)
-            for row in self.work_logs
-            if self._is_off_entry(row) and str(row.get("month", "")) == self._get_summary_month()
-        )
-        summary = [
-            f"{len(results) - problems} ticket allineati, {problems} con differenze."
-            if problems
-            else f"Tutti i {len(results)} ticket sono allineati col portale."
-        ]
-        if links:
-            summary.append(f"Collegate {len(links)} righe alla loro voce sul portale: ora si possono aggiornare o cancellare da qui.")
-        if extra_from_posts:
-            summary.append(
-                "Ore in più da messaggi scritti dal web: apri la conversazione del ticket (✉) e premi "
-                "«Importa … nell'app» sul tuo messaggio."
+        def open_conversation(ticket: str) -> None:
+            # The results stay open (without the modal grab) and update when you import from the conversation.
+            try:
+                window.grab_release()
+            except tk.TclError:
+                pass
+            self._open_ticket_conversation(ticket, self._find_ticket_description(ticket))
+
+        def recheck() -> None:
+            if self.jobs.running:
+                self._toast(f"Attendi: {self.jobs.label} in corso", "info")
+                return
+            window.destroy()
+            self._start_portal_compare(month_label)
+
+        def render() -> None:
+            view = local_view()
+            state["signature"] = signature(view)
+            for child in grid.winfo_children():
+                child.destroy()
+            for column, (text, width) in enumerate((("TICKET", 14), ("QUI (SINCR.)", 12), ("PORTALE", 10), ("STATO", 46))):
+                tk.Label(grid, text=text, font=F["caption"], bg=surface, fg=C["subtle"], width=width, anchor="w").grid(row=0, column=column, sticky="w", pady=(0, 6))
+            problems = 0
+            any_importable = False
+            posts_to_check = False
+            for row_index, (item, local_total, local_synced, posts) in enumerate(view, start=1):
+                ticket = str(item["ticket"])
+                status, kind = self._compare_status(item, local_total, local_synced)
+                if kind == "danger":
+                    problems += 1
+                cell = tk.Frame(grid, bg=surface)
+                cell.grid(row=row_index, column=0, sticky="w", pady=3)
+                tk.Label(cell, text=ticket, font=F["body_bold"], bg=surface, fg=C["text"]).pack(side="left")
+                if item.get("nearby"):
+                    tag = tk.Label(cell, text="altro mese", font=F["small"], bg=surface, fg=C["subtle"])
+                    tag.pack(side="left", padx=(6, 0))
+                    Tooltip(tag, f"Nessuna riga qui in {month_it}: trovato tra i ticket degli altri mesi")
+                tk.Label(grid, text=f"{local_synced:g}h", font=F["body"], bg=surface, fg=C["text"], anchor="w").grid(row=row_index, column=1, sticky="w")
+                portal_text = "—" if "error" in item else f"{float(item['portal_total']):g}h"  # type: ignore[arg-type]
+                tk.Label(grid, text=portal_text, font=F["body"], bg=surface, fg=C["text"], anchor="w").grid(row=row_index, column=2, sticky="w")
+                status_label = pill(grid, status if len(status) <= 70 else status[:67] + "…", kind)
+                status_label.grid(row=row_index, column=3, sticky="w")
+                if len(status) > 70:
+                    Tooltip(status_label, status)
+
+                actions = tk.Frame(grid, bg=surface)
+                actions.grid(row=row_index, column=4, sticky="e", padx=(12, 0))
+                if posts:
+                    any_importable = True
+                    hours = sum(portal_hours(post.get("time_spent")) or 0.0 for post, _h in posts)
+                    import_btn = button(actions, f"Importa {hours:g}h", lambda i=item, p=posts: import_posts(i, p), size="sm", parent_bg=surface)
+                    import_btn.pack(side="left", padx=(0, 4))
+                    lines = []
+                    for post, label in posts:
+                        moment = self._portal_post_time(post.get("post_date"))
+                        snippet = html_to_text(str(post.get("text") or "")).replace("\n", " ")[:60]
+                        lines.append(f"• {moment:%d/%m %H:%M} · {label} · {snippet}" if moment else f"• {label} · {snippet}")
+                    Tooltip(
+                        import_btn,
+                        "Ore inviate con questi tuoi messaggi ma assenti qui (es. scritti dal web): aggiunge le righe "
+                        "già sincronizzate. Al portale non viene inviato nulla.\n" + "\n".join(lines),
+                    )
+                elif kind == "danger" and float(item.get("posts_hours") or 0.0) > 0 and local_synced < float(item.get("portal_total") or 0.0):  # type: ignore[arg-type]
+                    posts_to_check = True
+                icon_button(actions, "chat", lambda t=ticket: open_conversation(t), parent_bg=surface, tooltip="Conversazione del ticket").pack(side="left")
+                icon_button(actions, "open", lambda t=ticket: self._open_ticket_for_row(t), parent_bg=surface, tooltip="Apri nel portale").pack(side="left")
+
+            summary = [
+                f"{len(view) - problems} ticket allineati, {problems} con differenze."
+                if problems
+                else f"Tutti i {len(view)} ticket sono allineati col portale."
+            ]
+            nearby_checked = int(result.get("nearby_checked") or 0)  # type: ignore[call-overload]
+            nearby_shown = sum(1 for item in results if item.get("nearby"))
+            if nearby_checked:
+                summary.append(
+                    f"Controllati anche {nearby_checked} ticket degli altri mesi: "
+                    + (f"{nearby_shown} con ore in {month_it} (segnati «altro mese»)." if nearby_shown else f"nessuno ha ore in {month_it}.")
+                )
+            nearby_errors = result.get("nearby_errors") or []
+            if nearby_errors:
+                summary.append(f"Non controllati per un errore: {', '.join(str(t) for t in nearby_errors)} (vedi log API).")  # type: ignore[union-attr]
+            if links:
+                summary.append(f"Collegate {len(links)} righe alla loro voce sul portale: ora si possono aggiornare o cancellare da qui.")
+            if any_importable:
+                summary.append("«Importa» aggiunge qui le ore dei tuoi messaggi scritti dal web, già sincronizzate (al portale non viene inviato nulla).")
+            if posts_to_check:
+                summary.append("Altre ore in più da messaggi: apri la conversazione del ticket (✉) per controllarle.")
+            off_local = sum(
+                self._hours_from_worklog_row(row)
+                for row in self.work_logs
+                if self._is_off_entry(row) and str(row.get("month", "")) == month_label
             )
-        # Extra Off is not compared: get_times "extra_times" is not the Day Off total of the Monthly Report.
-        summary.append(f"Extra Off non confrontati (qui {off_local:g}h): controllali nel Monthly Report, riga Day Off.")
-        if result.get("cancelled"):
-            summary.append("Confronto interrotto: alcuni ticket non sono stati controllati.")
-        tk.Label(body, text="\n".join(summary), font=F["body"], bg=surface, fg=C["muted"], justify="left", anchor="w", wraplength=700).pack(fill="x", pady=(14, 0))
+            # Extra Off is not compared: get_times "extra_times" is not the Day Off total of the Monthly Report.
+            summary.append(f"Extra Off non confrontati (qui {off_local:g}h): controllali nel Monthly Report, riga Day Off.")
+            if result.get("cancelled"):
+                summary.append("Confronto interrotto: alcuni ticket non sono stati controllati.")
+            summary_label.configure(text="\n".join(summary))
 
+        def fit() -> None:
+            """Fit the window to its content, keeping it where it is (and never narrower)."""
+            if not window.winfo_exists():
+                return
+            window.update_idletasks()
+            width = max(window.winfo_reqwidth(), window.min_width, window.winfo_width())
+            window.geometry(f"{width}x{window.winfo_reqheight()}")
+
+        def refresh() -> None:
+            render()
+            fit()
+
+        def poll() -> None:
+            if not window.winfo_exists():
+                return
+            if signature(local_view()) != state["signature"]:
+                refresh()
+            window.after(1000, poll)
+
+        render()
         button(window.footer, "Apri log API", self._open_api_log, variant="ghost", parent_bg=surface).pack(side="left")
         button(window.footer, "Chiudi", window.destroy, variant="primary").pack(side="right")
+        button(window.footer, "Ricontrolla", recheck, parent_bg=surface).pack(side="right", padx=(0, 8))
         window.recenter()
+        window.after(100, fit)  # once the summary has wrapped to the real width
+        window.after(1000, poll)
 
     def _open_ticket_for_row(self, ticket: str) -> None:
         ticket_code = self._normalize_ticket_code(ticket)
