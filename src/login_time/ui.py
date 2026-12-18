@@ -68,6 +68,7 @@ SCROLL_UNITA_PER_SCATTO = 3  # unità per ogni scatto della rotellina (3 x 20 = 
 ENTRY_TYPES = [
     ("work", "Lavoro"),
     ("off", "Extra Off"),
+    ("others", "Others"),
     ("qxsupport_synced", "QxSupport ✓"),
     ("open_ticket", "Apri ticket ↗"),
 ]
@@ -78,6 +79,21 @@ OFF_TYPES = [
     ("Other", "Altro"),
 ]
 OFF_TYPE_LABELS = dict(OFF_TYPES)
+# Categories of the "Others" tab of the portal Extra Hours page. Sent like Extra Off
+# (/api/extrahours/add) with the Clockify task of the category (see config.CLOCKIFY_TASKS).
+OTHER_EXTRA_TYPES = [
+    "Internal Meeting",
+    "Customer Meeting",
+    "Customer Support",
+    "Training",
+    "Research",
+    "Administration",
+    "Demos",
+    "Suppliers",
+    "Trade Show",
+]
+DEFAULT_OTHER_EXTRA_TYPE = "Internal Meeting"
+OTHERS_TICKET = "OTHERS"
 FILTERS = [
     ("all", "Tutte"),
     ("pending", "Da sincronizzare"),
@@ -982,6 +998,8 @@ class LoginWindow(tk.Tk):
 
         entry_type_var = tk.StringVar(value=default_type)
         off_type_var = tk.StringVar(value="Annual Leave")
+        others_type_var = tk.StringVar(value=DEFAULT_OTHER_EXTRA_TYPE)
+        already_on_portal_var = tk.BooleanVar(value=False)
         if self.selected_month_offset == 0:
             default_day = datetime.now().date()
         else:
@@ -1010,7 +1028,7 @@ class LoginWindow(tk.Tk):
         ticket_titles: dict[str, str] = {}
         for row in self.work_logs:
             ticket_code = self._normalize_ticket_code(str(row.get("ticket", "")).strip()).upper()
-            if ticket_code in {"", "QUIX-", "OFF", "QXSUPPORT"}:
+            if ticket_code in {"", "QUIX-", "OFF", OTHERS_TICKET, "QXSUPPORT"}:
                 continue
             title = str(row.get("description", "")).strip()
             if ticket_code not in ticket_titles or (title and not ticket_titles[ticket_code]):
@@ -1072,6 +1090,14 @@ class LoginWindow(tk.Tk):
         field_label(off_type_section, "Tipo di assenza").pack(anchor="w", pady=(0, 6))
         ChoiceChips(off_type_section, off_type_var, OFF_TYPES, bg=surface).pack(anchor="w")
 
+        # Others category (Extra Hours, tab "Others" of the portal)
+        others_type_section = section()
+        field_label(others_type_section, "Categoria (tab Others del portale)").pack(anchor="w", pady=(0, 6))
+        others_combo = ttk.Combobox(
+            others_type_section, font=(FAMILY, 11), values=OTHER_EXTRA_TYPES, textvariable=others_type_var, state="readonly", width=28
+        )
+        others_combo.pack(anchor="w")
+
         # Dates + hours
         def labelled_entry(parent: tk.Misc, text: str, var: tk.StringVar, column: int) -> tk.Entry:
             cell = tk.Frame(parent, bg=surface)
@@ -1119,6 +1145,15 @@ class LoginWindow(tk.Tk):
         tk.Label(info_box, text=info_glyph, font=info_font, bg=C["off_bg"], fg="#c9daff").pack(side="left")
         tk.Label(info_box, textvariable=off_summary_var, font=F["body"], bg=C["off_bg"], fg="#c9daff").pack(side="left", padx=(8, 0))
 
+        # Already on the portal (Extra Off / Others written from the web)
+        already_section = section()
+        checkbox(
+            already_section,
+            "Già inserita sul portale: salvala come sincronizzata, senza inviare nulla",
+            already_on_portal_var,
+            bg=surface,
+        ).pack(anchor="w")
+
         # Error
         error_section = section()
         error_label = tk.Label(error_section, text="", font=F["body"], bg=surface, fg=C["danger"], anchor="w", justify="left", wraplength=580)
@@ -1139,9 +1174,10 @@ class LoginWindow(tk.Tk):
         def layout() -> None:
             selected = entry_type_var.get()
             is_off = selected == "off"
+            is_others = selected == "others"
             is_qx = selected == "qxsupport_synced"
             visible = [
-                ticket_locked_section if (is_off or is_qx) else ticket_edit_section,
+                ticket_locked_section if (is_off or is_qx or is_others) else ticket_edit_section,
             ]
             if selected == "open_ticket":
                 visible.append(open_section)
@@ -1164,13 +1200,17 @@ class LoginWindow(tk.Tk):
                 visible.append(off_type_section)
                 visible.append(range_date_section)
             else:
+                if is_others:
+                    visible.append(others_type_section)
                 visible.append(single_date_section)
             visible.append(chips_section)
-            if not is_off:
+            if not is_off and not is_others:
                 visible.append(description_section)
             visible.append(comment_section)
             if is_off:
                 visible.append(off_summary_section)
+            if is_off or is_others:
+                visible.append(already_section)
             if error_label.cget("text"):
                 visible.append(error_section)
 
@@ -1182,7 +1222,7 @@ class LoginWindow(tk.Tk):
                     pady = (0, 8)
                 frame.pack(fill="x", pady=pady)
 
-            if selected in ALREADY_SYNCED_TYPES:
+            if selected in ALREADY_SYNCED_TYPES or ((is_off or is_others) and already_on_portal_var.get()):
                 sync_check.pack_forget()
             elif not sync_check.winfo_ismapped():
                 sync_check.pack(side="left")
@@ -1250,6 +1290,10 @@ class LoginWindow(tk.Tk):
                     comment_current = ""
                 if hours_var.get().strip().lower() == "8h":
                     hours_var.set("1h")
+            if leaving == "others" and selected_type != "others":
+                if comment_current in set(OTHER_EXTRA_TYPES):
+                    comment_text.delete("1.0", "end")
+                    comment_current = ""
             if leaving == "qxsupport_synced" and selected_type != "qxsupport_synced":
                 if comment_current == "Imported manually from QxSupport web":
                     comment_text.delete("1.0", "end")
@@ -1263,6 +1307,11 @@ class LoginWindow(tk.Tk):
                     hours_var.set("8h")
                 if not comment_current:
                     comment_text.insert("1.0", OFF_TYPE_LABELS.get(off_type_var.get(), "Ferie"))
+            elif selected_type == "others":
+                locked_ticket_var.set(OTHERS_TICKET)
+                comment_title.configure(text="Commento")
+                if not comment_current:
+                    comment_text.insert("1.0", others_type_var.get())
             elif selected_type == "qxsupport_synced":
                 locked_ticket_var.set("QXSUPPORT")
                 comment_title.configure(text="Commento")
@@ -1291,12 +1340,22 @@ class LoginWindow(tk.Tk):
                 hours_var.set("8h")
             refresh_summary()
 
+        def refresh_others_defaults(*_: object) -> None:
+            if entry_type_var.get() != "others":
+                return
+            current = comment_text.get("1.0", "end").strip()
+            if current in set(OTHER_EXTRA_TYPES) | {""}:
+                comment_text.delete("1.0", "end")
+                comment_text.insert("1.0", others_type_var.get())
+
         def save() -> None:
             selected_type = entry_type_var.get()
             if selected_type == "open_ticket":
                 open_conversation_from_modal()
                 return
             is_off = selected_type == "off"
+            is_others = selected_type == "others"
+            already_on_portal = (is_off or is_others) and already_on_portal_var.get()
             comment = comment_text.get("1.0", "end").strip()
 
             if selected_type in {"work", "ticket_synced"}:
@@ -1316,7 +1375,7 @@ class LoginWindow(tk.Tk):
                 return
 
             if not comment:
-                show_error("Il commento è obbligatorio." if is_off or selected_type == "qxsupport_synced" else "Il work log è obbligatorio.")
+                show_error("Il commento è obbligatorio." if is_off or is_others or selected_type == "qxsupport_synced" else "Il work log è obbligatorio.")
                 return
 
             start = self._parse_user_date(date_var.get())
@@ -1342,8 +1401,14 @@ class LoginWindow(tk.Tk):
                 days = [start]
 
             description = description_var.get().strip()
+            extra_type = ""
             if is_off:
                 description = off_type_var.get().lower()
+                extra_type = off_type_var.get()
+            elif is_others:
+                extra_type = others_type_var.get() or DEFAULT_OTHER_EXTRA_TYPE
+                description = extra_type
+            saved_at = datetime.now().astimezone().isoformat(timespec="seconds") if already_on_portal else ""
 
             for day in days:
                 saved = self._append_worklog_entry_with_status(
@@ -1351,8 +1416,10 @@ class LoginWindow(tk.Tk):
                     hours_var.get(),
                     description,
                     comment,
+                    api_synced=already_on_portal,
+                    api_synced_at=saved_at,
                     entry_type=selected_type,
-                    off_type=off_type_var.get() if is_off else "",
+                    off_type=extra_type,
                     log_date=day,
                     render=False,
                 )
@@ -1367,6 +1434,10 @@ class LoginWindow(tk.Tk):
             window.destroy()
 
             count = len(days)
+            if already_on_portal:
+                what = f"{ticket_code} · {parsed[0]}" if count == 1 else f"{count} voci {ticket_code}"
+                self._toast(f"{what} salvata come già presente sul portale" if count == 1 else f"{what} salvate come già presenti sul portale")
+                return
             if sync_now_var.get() and selected_type not in ALREADY_SYNCED_TYPES:
                 if count == 1:
                     self._sync_single_worklog(0)
@@ -1382,6 +1453,8 @@ class LoginWindow(tk.Tk):
 
         entry_type_var.trace_add("write", refresh_form_for_type)
         off_type_var.trace_add("write", refresh_off_defaults)
+        others_type_var.trace_add("write", refresh_others_defaults)
+        already_on_portal_var.trace_add("write", lambda *_: layout())
         for var in (date_var, end_var, hours_var):
             var.trace_add("write", refresh_summary)
 
@@ -1497,13 +1570,12 @@ class LoginWindow(tk.Tk):
         render: bool = True,
         extra_fields: dict[str, str] | None = None,
     ) -> bool:
-        normalized_type = "off" if str(entry_type).strip().lower() == "off" else "work"
-        if str(entry_type).strip().lower() == "qxsupport_synced":
-            normalized_type = "qxsupport_synced"
-        elif str(entry_type).strip().lower() == "ticket_synced":
-            normalized_type = "ticket_synced"
+        raw_type = str(entry_type).strip().lower()
+        normalized_type = raw_type if raw_type in {"off", "others", "qxsupport_synced", "ticket_synced"} else "work"
         if normalized_type == "off":
             ticket_code = "OFF"
+        elif normalized_type == "others":
+            ticket_code = OTHERS_TICKET
         elif normalized_type == "qxsupport_synced":
             ticket_code = "QXSUPPORT"
         else:
@@ -1531,6 +1603,10 @@ class LoginWindow(tk.Tk):
         if normalized_type == "off":
             ticket_description = description.strip() or "annual leave"
             normalized_off_type = off_type.strip() or "Annual Leave"
+        elif normalized_type == "others":
+            # off_type holds the Extra Hours category for Others too (same field the sync reads).
+            normalized_off_type = off_type.strip() or DEFAULT_OTHER_EXTRA_TYPE
+            ticket_description = description.strip() or normalized_off_type
         elif normalized_type == "qxsupport_synced":
             ticket_description = description.strip() or "QxSupport monthly import"
             normalized_off_type = ""
@@ -1773,6 +1849,7 @@ class LoginWindow(tk.Tk):
         pending_count = sum(1 for e in entries if not self._is_worklog_synced(e["row"]))
         total_hours = sum(self._hours_from_worklog_row(e["row"]) for e in entries)
         is_off = ticket == "OFF"
+        is_others = ticket == OTHERS_TICKET
         is_qx = ticket == "QXSUPPORT"
         searching = bool(self.search_var.get().strip())
         expanded = True if searching else self.expanded_tickets.get(ticket, pending_count > 0)
@@ -1799,6 +1876,8 @@ class LoginWindow(tk.Tk):
         description = str(bundle["description"] or "")
         if is_off:
             description = "Extra Off · Ferie / Malattia / Permessi"
+        elif is_others:
+            description = "Extra Hours · Others · Internal Meeting, Training, …"
         description = description or "Nessuna descrizione"
         desc_label = tk.Label(head, text=description, font=F["body"], fg=C["muted"], bg=surface, anchor="w", width=1)
         desc_label.grid(row=0, column=2, sticky="ew")
@@ -1824,13 +1903,13 @@ class LoginWindow(tk.Tk):
             sync_btn.grid(row=0, column=6, padx=(12, 0))
         else:
             pill(head, "Tutte sincronizzate", "synced").grid(row=0, column=5)
-        if not is_off and not is_qx:
+        if not is_off and not is_qx and not is_others:
             icon_button(
                 head, "chat", lambda t=ticket, d=description: self._open_ticket_conversation(t, d), parent_bg=surface, tooltip="Conversazione · nota interna con ore"
             ).grid(row=0, column=7, padx=(8, 0))
             icon_button(head, "open", lambda t=ticket: self._open_ticket_for_row(t), parent_bg=surface, tooltip="Apri ticket nel portale").grid(row=0, column=8, padx=(2, 0))
         more_btn = icon_button(head, "more", None, parent_bg=surface, tooltip="Altre azioni")
-        more_btn.configure(command=lambda b=more_btn, t=ticket, d=description, p=pending_count, o=is_off or is_qx: self._show_ticket_menu(b, t, d, p, o))
+        more_btn.configure(command=lambda b=more_btn, t=ticket, d=description, p=pending_count, o=is_off or is_qx or is_others: self._show_ticket_menu(b, t, d, p, o))
         more_btn.grid(row=0, column=9, padx=(2, 0))
 
         if not expanded:
@@ -1869,8 +1948,11 @@ class LoginWindow(tk.Tk):
         hours_label.grid(row=0, column=1, sticky="w")
 
         work_log = str(entry_item["work_log"] or "")
-        if self._is_off_entry(row):
-            off_label = OFF_TYPE_LABELS.get(str(row.get("off_type", "")), str(row.get("off_type", "")) or "Extra Off")
+        if self._is_extra_hours_entry(row):
+            if self._is_off_entry(row):
+                off_label = OFF_TYPE_LABELS.get(str(row.get("off_type", "")), str(row.get("off_type", "")) or "Extra Off")
+            else:
+                off_label = str(row.get("off_type", "")).strip() or DEFAULT_OTHER_EXTRA_TYPE
             work_log = off_label if not work_log or work_log.lower() == off_label.lower() else f"{off_label} · {work_log}"
         shown = work_log if len(work_log) <= 200 else work_log[:197] + "…"
         log_label = tk.Label(line, text=shown or "—", font=F["body"], fg=C["text"], bg=normal_bg, anchor="w", width=1)
@@ -2512,7 +2594,7 @@ class LoginWindow(tk.Tk):
         nearby: set[str] = set()
         for row in self.work_logs:
             ticket = str(row.get("ticket", "")).strip()
-            if ticket in {"", "OFF", "QXSUPPORT"}:
+            if ticket in {"", "OFF", OTHERS_TICKET, "QXSUPPORT"}:
                 continue
             month = str(row.get("month", ""))
             if month == month_label:
@@ -2910,6 +2992,13 @@ class LoginWindow(tk.Tk):
             )
             # Extra Off is not compared: get_times "extra_times" is not the Day Off total of the Monthly Report.
             summary.append(f"Extra Off non confrontati (qui {off_local:g}h): controllali nel Monthly Report, riga Day Off.")
+            others_local = sum(
+                self._hours_from_worklog_row(row)
+                for row in self.work_logs
+                if self._is_other_extra_entry(row) and str(row.get("month", "")) == month_label
+            )
+            if others_local:
+                summary.append(f"Others non confrontati (qui {others_local:g}h): controllali nella pagina Extra Hours, tab Others.")
             if result.get("cancelled"):
                 summary.append("Confronto interrotto: alcuni ticket non sono stati controllati.")
             summary_label.configure(text="\n".join(summary))
@@ -3265,14 +3354,16 @@ class LoginWindow(tk.Tk):
                             or task_names.get(str(payload.get("id_clockify_task", "")))
                             or off_type
                         )
+                    is_others_task = off_type in OTHER_EXTRA_TYPES
+                    default_comment = off_type if is_others_task else "annual leave"
                     saved = self._append_worklog_entry_with_status(
-                        "OFF",
+                        OTHERS_TICKET if is_others_task else "OFF",
                         working_time_entry.get().strip(),
-                        local_comment_entry.get().strip() or "annual leave",
-                        local_comment_entry.get().strip() or "annual leave",
+                        local_comment_entry.get().strip() or default_comment,
+                        local_comment_entry.get().strip() or default_comment,
                         api_synced=True,
                         api_synced_at=datetime.now().isoformat(timespec="seconds"),
-                        entry_type="off",
+                        entry_type="others" if is_others_task else "off",
                         off_type=off_type,
                     )
                 else:
@@ -3602,6 +3693,14 @@ class LoginWindow(tk.Tk):
     def _is_off_entry(self, row: dict[str, str]) -> bool:
         return str(row.get("entry_type", "work")).strip().lower() == "off"
 
+    def _is_other_extra_entry(self, row: dict[str, str]) -> bool:
+        """Extra Hours of the portal "Others" tab (Internal Meeting, Training, …): work time, not an absence."""
+        return str(row.get("entry_type", "work")).strip().lower() == "others"
+
+    def _is_extra_hours_entry(self, row: dict[str, str]) -> bool:
+        """Rows sent with /api/extrahours/add: Extra Off and Others."""
+        return self._is_off_entry(row) or self._is_other_extra_entry(row)
+
     @staticmethod
     def _is_api_lock_error(exc: Exception | str) -> bool:
         text = str(exc).lower()
@@ -3614,6 +3713,8 @@ class LoginWindow(tk.Tk):
         raw = str(row.get("off_type", "")).strip()
         if raw:
             return raw
+        if self._is_other_extra_entry(row):
+            return DEFAULT_OTHER_EXTRA_TYPE
         description = str(row.get("description", "")).strip()
         if description:
             return description
@@ -3686,6 +3787,8 @@ class LoginWindow(tk.Tk):
         date_variants = self._extra_hours_date_variants(date_value)
         type_value = self._extra_hours_type_from_row(row)
         task_id = get_clockify_task_id(type_value)
+        if not task_id and self._is_other_extra_entry(row):
+            raise RuntimeError(f"categoria Others «{type_value}» sconosciuta: manca il suo id Clockify in config.CLOCKIFY_TASKS.")
         entry_guid = self._request_extra_hours_guid(token)
         description_value = str(row.get("comment", "")).strip() or str(row.get("description", "")).strip() or "extra off"
         payload_hours: int | float = int(decimal_hours) if float(decimal_hours).is_integer() else decimal_hours
@@ -3927,8 +4030,9 @@ class LoginWindow(tk.Tk):
                 self._mark_row_as_extra_hours_synced(row)
                 return True
             payload_preview = json.dumps(payload, ensure_ascii=False) if "payload" in locals() else "{}"
+            kind = "Others" if self._is_other_extra_entry(row) else "extra off"
             raise RuntimeError(
-                "Failed to sync extra off entry with /api/extrahours/add: "
+                f"Failed to sync {kind} entry with /api/extrahours/add: "
                 f"{exc} | Payload: {payload_preview}"
             ) from exc
 
@@ -4296,7 +4400,7 @@ class LoginWindow(tk.Tk):
         """How a synced row exists on the portal: "entry" (working_hours, updatable), "off", "web" or ""."""
         if not (self._is_worklog_synced(row) or row.get("api_pending_action") == "update"):
             return ""
-        if self._is_off_entry(row):
+        if self._is_extra_hours_entry(row):
             return "off"
         if str(row.get("api_post_uuid", "")).strip():
             return "web"
@@ -4307,13 +4411,13 @@ class LoginWindow(tk.Tk):
     def _sync_row_with_portal(self, token: str, row: dict[str, str]) -> None:
         """Send one row to the portal and mark *that dict* as synced. Runs on the worker thread:
         it must not touch Tk; it works on a copy of the row."""
-        kind = "Extra Off" if self._is_off_entry(row) else "lavoro"
+        kind = "Extra Off" if self._is_off_entry(row) else ("Others" if self._is_other_extra_entry(row) else "lavoro")
         api_log.event(
             f"SYNC {row.get('ticket', '')} · {row.get('log_date', '')} · {row.get('working_time', '')} · {kind} · "
             f"mese {row.get('month', '')}"
         )
         try:
-            if self._is_off_entry(row):
+            if self._is_extra_hours_entry(row):
                 self._sync_extra_hours_row(token, row)
             else:
                 resolved_uuid, payload = self._build_api_payload_for_row(row, token)
@@ -4612,7 +4716,11 @@ class LoginWindow(tk.Tk):
         elif kind == "off":
             options_spec = [
                 ("local", "Correggi solo qui: il portale resta com'è"),
-                ("resend", "Rimanda al portale: crea una seconda voce Extra Off (cancella prima quella vecchia dal web)"),
+                (
+                    "resend",
+                    f"Rimanda al portale: crea una seconda voce {'Others' if self._is_other_extra_entry(row) else 'Extra Off'} "
+                    "(cancella prima quella vecchia dal web)",
+                ),
             ]
         elif kind == "web":
             note = (
@@ -4773,7 +4881,8 @@ class LoginWindow(tk.Tk):
         else:
             question = f"Rimuovere {title}?\n\n"
             if kind == "off":
-                question += "È un Extra Off già inviato: verrà rimosso solo da qui, sul portale va cancellato dal web."
+                what = "una voce Others già inviata" if self._is_other_extra_entry(row) else "un Extra Off già inviato"
+                question += f"È {what}: verrà rimossa solo da qui, sul portale va cancellata dal web (pagina Extra Hours)."
             elif kind == "web":
                 question += "Le ore sono sul portale come voce web o messaggio: verranno rimosse solo da qui."
             else:

@@ -9,7 +9,8 @@ locally and sync it to Quixant Hub (`https://support.quixant.com`) through its A
 - Month picker (any past month) with a marker on months that still have pending rows
 - Ticket cards grouped by ticket, collapsible, with filters (all / pending / synced / Extra Off) and search
 - One "New entry" dialog for work, Extra Off (date range → one row per working day),
-  QxSupport and tickets already on the portal
+  Others (Extra Hours "Others" tab: Internal Meeting, Training, …), QxSupport and tickets already on the portal.
+  Extra Off / Others already entered from the web can be saved as synced ("Già inserita sul portale")
 - Background API sync (per row, per ticket, per month) with progress and cancel
 - Warning before re-sending a row that was edited after being synced (the portal would get a duplicate)
 - Import of QxSupport hours for the selected month
@@ -57,7 +58,7 @@ or double-click `login_time.bat`.
 - `worklogs.json` – local worklog rows
 - `ticket_uuid_cache.json` – ticket code → portal UUID cache
 - `docs/DESIGN_BRIEF.md` – UI brief and rationale of the technical choices
-- `docs/extra-off-api.md` – verified Extra Off API flow
+- `docs/extra-off-api.md` – verified Extra Off API flow, and the Others categories sent the same way
 - `docs/SECURITY.md` – how password and token are handled, comparison with the browser, limits and checks
 - `docs/jira.md` – Jira page: Duo login (OAuth) or API token, endpoints used, troubleshooting
 - `jira_settings.json` – Jira site, email, OAuth Client ID (git-ignored, no secret or token inside)
