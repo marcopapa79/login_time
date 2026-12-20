@@ -109,6 +109,11 @@ STATUS_BAR_MARGIN = 24 + 30
 # "Confronta col portale" also checks the tickets used this many months before/after the selected one:
 # hours written from the web on them would otherwise go unnoticed.
 COMPARE_NEARBY_MONTHS = 6
+# Local holidays of the workplace, as (month, day), on top of the national ones.
+# The Quixant Hub Monthly Report counts them too: on 21/12/2026 (a Monday) it expects 160h, not 168h.
+LOCAL_HOLIDAYS = [
+    (12, 21),  # Patrono di Torrita Tiberina
+]
 
 
 class LoginWindow(tk.Tk):
@@ -3651,7 +3656,8 @@ class LoginWindow(tk.Tk):
     def _italian_public_holidays(self, year: int) -> set[date]:
         easter_sunday = self._easter_sunday(year)
         easter_monday = easter_sunday + timedelta(days=1)
-        return {
+        local = {date(year, month, day) for month, day in LOCAL_HOLIDAYS}
+        return local | {
             date(year, 1, 1),
             date(year, 1, 6),
             date(year, 4, 25),
